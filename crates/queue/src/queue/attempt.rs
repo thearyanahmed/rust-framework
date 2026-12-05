@@ -181,9 +181,10 @@ impl Attempt {
     /// Add `jobs` to this job's batch.
     ///
     /// `jobs` is a job or chain, a tuple of jobs and chains, or an iterable of jobs or chains. The
-    /// new jobs join the batch only if this attempt succeeds or deletes the job, and they're
-    /// dispatched to the same place as the batch's other jobs. The batch doesn't finish until the
-    /// new jobs have run.
+    /// new jobs join the batch only when this attempt's success (or deletion) is the one the batch
+    /// counts, so a second run or a retry of the job doesn't add them again. They're dispatched to
+    /// the same place as the batch's other jobs once the batch has saved them, and if they can't
+    /// be dispatched, the batch is cancelled. The batch doesn't finish until the new jobs have run.
     ///
     /// If the job isn't one of a batch's jobs, or a job can't be encoded, this calls
     /// [`fail`](Self::fail) with the error.

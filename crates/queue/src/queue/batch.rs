@@ -247,6 +247,7 @@ async fn skip(
             None,
             rest.to_vec(),
             Vec::new(),
+            Vec::new(),
             context.clone(),
         )
         .await?;
@@ -346,39 +347,62 @@ pub(crate) fn settle<'a>(
         let Some(ended) = ended else {
             return Ok(());
         };
-        if ended == Ended::Succeeded && !changes.added.is_empty() {
-            add(id, changes.added, &context).await?;
-        }
 
-        record(id, job.into_uuid(), ended, error, rest, changes.chained, context).await
+        record(
+            id,
+            job.into_uuid(),
+            ended,
+            error,
+            rest,
+            changes.chained,
+            changes.added,
+            context,
+        )
+        .await
     })
 }
 
-async fn add(id: BatchId, jobs: Vec<Chain>, context: &Context) -> Result<()> {
-    let manager = QueueManager::of(context.services());
-    let store = Store::open(&manager)?;
-    let members: Vec<_> = jobs.iter().flat_map(Chain::member_ids).collect();
-    let options = store.add(id, &members).await?;
-
-    push(&manager, &store, id, &options, jobs, context, &context.values()).await
-}
-
+/// Record how the member `member` of the batch `id` ended, with the chained jobs and the added
+/// jobs that join the batch when it succeeds.
+#[expect(clippy::too_many_arguments, reason = "every argument is part of one record")]
 fn record<'a>(
     id: BatchId,
     member: uuid::Uuid,
     ended: Ended,
     error: Option<&'a Error>,
     rest: Vec<uuid::Uuid>,
-    joined: Vec<uuid::Uuid>,
+    chained: Vec<uuid::Uuid>,
+    added: Vec<Chain>,
     context: Context,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(async move {
-        let store = Store::open(&QueueManager::of(context.services()))?;
-        if let Some(reached) = store.record(id, member, ended, &rest, &joined).await? {
+        let manager = QueueManager::of(context.services());
+        let store = Store::open(&manager)?;
+        let added = if ended == Ended::Succeeded { added } else { Vec::new() };
+        let joined: Vec<_> = chained
+            .into_iter()
+            .chain(added.iter().flat_map(Chain::member_ids))
+            .collect();
+        let Some(reached) = store.record(id, member, ended, &rest, &joined).await? else {
+            // A member that was already counted, as on a retry or a second run, adds nothing.
+            // A batch that's gone, such as after pruning, can't take the added jobs.
+            if !added.is_empty() && store.find(id).await?.is_none() {
+                return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
+            }
+            return Ok(());
+        };
+        if added.is_empty() {
             fire(id, reached, error, &context).await;
+            return Ok(());
         }
 
-        Ok(())
+        // The added jobs joined in the same transaction that counted this member, which raised
+        // the pending count by as many jobs, so the callbacks fired here can't find the batch
+        // finished. The jobs are pushed only once that transaction is saved, so a retry can't
+        // add them again.
+        let options = reached.options.clone();
+        fire(id, reached, error, &context).await;
+        push(&manager, &store, id, &options, added, &context, &context.values()).await
     })
 }
 
@@ -468,7 +492,17 @@ async fn record_step(
         return Ok(());
     };
 
-    record(outer, id.into_uuid(), ended, error, rest, Vec::new(), context.clone()).await
+    record(
+        outer,
+        id.into_uuid(),
+        ended,
+        error,
+        rest,
+        Vec::new(),
+        Vec::new(),
+        context.clone(),
+    )
+    .await
 }
 
 pub(crate) fn is_cancelled(id: BatchId) -> BoxFuture<'static, Result<bool>> {
@@ -922,7 +956,7 @@ impl IntoJobs for PendingBatch {
 mod unsupported {
     use std::convert::Infallible;
 
-    use super::{Batch, BatchId, BatchSpec, Created, Ended, Options, Reached};
+    use super::{Batch, BatchId, BatchSpec, Created, Ended, Reached};
     use crate::queue::QueueManager;
 
     use crate::Result;
@@ -938,10 +972,6 @@ mod unsupported {
         }
 
         pub(crate) async fn create(&self, _batch: &BatchSpec) -> Result<Created> {
-            match self.0 {}
-        }
-
-        pub(crate) async fn add(&self, _id: BatchId, _members: &[uuid::Uuid]) -> Result<Options> {
             match self.0 {}
         }
 

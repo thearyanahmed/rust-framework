@@ -1129,7 +1129,7 @@ impl SplitImport {
 }
 ```
 
-The batch remains open until all added jobs finish as well. To cancel the batch from within a job, call `attempt.cancel_batch()`; workers skip any remaining pending jobs, and the batch's `then` callbacks will not run. Outside a job, cancel a batch with `queue::cancel_batch(batch_id).await?`.
+The batch remains open until all added jobs finish as well. Jobs are added once: they join the batch with the success that counts, so a retry of the adding job does not add them twice. To cancel the batch from within a job, call `attempt.cancel_batch()`; workers skip any remaining pending jobs, and the batch's `then` callbacks will not run. Outside a job, cancel a batch with `queue::cancel_batch(batch_id).await?`.
 
 <a name="inspecting-batches"></a>
 ### Inspecting batches

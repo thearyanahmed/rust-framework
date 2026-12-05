@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use laravel::time::ToSpan;
 
 use crate::queue::Records;
 use crate::queue::database::{create_failed_table, create_table};
+use crate::support::memory::{Memory, MemoryDriver};
 
 #[derive(Debug, Queueable)]
 struct Item {
@@ -1096,4 +1098,206 @@ async fn stored_batches(app: &Application) -> Vec<(String, i64)> {
     })
     .await
     .unwrap()
+}
+
+#[derive(Queueable)]
+struct AddsB;
+
+#[job(tries = 2)]
+impl AddsB {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("a attempt {}", attempt.number()));
+        attempt.add_to_batch([item("b")]);
+    }
+}
+
+#[tokio::test]
+async fn a_retried_job_whose_chain_cant_go_on_adds_its_jobs_once() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-adds-once");
+    let memory = Arc::new(Memory::failing_push_of("c"));
+    let app = memory_application(&directory, &memory).await;
+    let id = dispatch(
+        &app,
+        queue::batch([queue::chain(AddsB).then(item("c"))]).then(Note("then".into())),
+    )
+    .await;
+
+    // A succeeds and adds b, but pushing c fails, so the worker retries a.
+    work_on(&app, "memory").await.assert_successful();
+
+    let records = records(&app).await;
+    let runs = |name: &str| records.iter().filter(|record| *record == name).count();
+    let counts = counts(&app, id).await;
+    assert!(memory.failed_a_push(), "pushing c should have failed once");
+    assert_eq!(
+        runs("b"),
+        1,
+        "b, which a added, should run once. Records: {records:?}, (total, pending, failed): {counts:?}"
+    );
+    assert_eq!(runs("c"), 1, "c should run once. Records: {records:?}");
+    assert_eq!(
+        counts,
+        (3, 0, 0),
+        "the batch should count a, b, and c once each as (total, pending, failed). Records: {records:?}"
+    );
+    assert!(find(&app, id).await.is_finished(), "{counts:?} {records:?}");
+    assert_eq!(runs("then"), 1, "{counts:?} {records:?}");
+    assert_eq!(records, ["a attempt 1", "b", "a attempt 2", "c", "then"]);
+}
+
+/// An application whose default queue connection keeps its jobs in `memory`, with its batches
+/// in a SQLite file in `directory`.
+async fn memory_application(directory: &crate::support::TempDir, memory: &Arc<Memory>) -> Application {
+    let url = format!("sqlite://{}?mode=rwc", directory.join("batches.sqlite").display());
+    // This creates the batch tables in the file the app below shares.
+    application(url.clone(), "database").await;
+    let shared = Arc::clone(memory);
+
+    Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.queue.default = "memory".into();
+            config.queue.failed = laravel::config::queue::FailedJobs::Discard;
+            config
+                .queue
+                .add_connection("memory", laravel::config::queue::ConnectionConfig::custom("Memory"));
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), DatabaseConnection::new(url));
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+            services.instance(Repaired::default());
+            services.instance(Notes::default());
+        })
+        .with_services(move |app| {
+            app.queue().extend("memory", move |_app, _definition| {
+                let memory = Arc::clone(&shared);
+                async move { Ok(MemoryDriver(memory)) }
+            });
+        })
+        .create()
+}
+
+async fn work_on(app: &Application, connection: &str) -> TestCommandResult {
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        app.command(&format!("queue:work {connection} --stop-when-empty")),
+    )
+    .await
+    .expect("the worker should stop once no job is available")
+}
+
+#[tokio::test]
+async fn a_job_whose_added_jobs_cant_be_pushed_cancels_its_batch_and_its_retry_adds_nothing() {
+    let directory = crate::support::TempDir::new("queue-batches-add-push-fails");
+    let memory = Arc::new(Memory::failing_push_of("b"));
+    let app = memory_application(&directory, &memory).await;
+    let id = dispatch(
+        &app,
+        queue::batch([AddsB])
+            .then(Note("then".into()))
+            .finally(Note("finally".into())),
+    )
+    .await;
+
+    // A's success is counted with b, but pushing b fails, so the batch is cancelled, b is
+    // skipped, and the worker retries a, which the cancelled batch skips.
+    let result = work_on(&app, "memory").await;
+    result.assert_successful();
+
+    let records = records(&app).await;
+    assert!(memory.failed_a_push(), "pushing b should have failed once");
+    assert_eq!(
+        records,
+        ["a attempt 1", "finally"],
+        "b never runs, `then` never runs, and the retry adds nothing. {}",
+        result.output()
+    );
+    assert_eq!(
+        counts(&app, id).await,
+        (2, 0, 0),
+        "a's retry doesn't add b again, as (total, pending, failed)"
+    );
+    let batch = find(&app, id).await;
+    assert!(batch.is_cancelled() && batch.is_finished());
+    assert!(memory.jobs.lock().unwrap().is_empty());
+}
+
+#[derive(Queueable)]
+struct HoldAndAdd(String);
+
+#[job(tries = 2)]
+impl HoldAndAdd {
+    async fn handle(self, records: Inject<Records>, gate: Inject<Gate>, attempt: &Attempt) {
+        records.push(self.0);
+        attempt.add_to_batch([item("b")]);
+        if attempt.number() == 1 {
+            let mut open = gate.0.subscribe();
+            let _ = tokio::time::timeout(Duration::from_secs(20), open.wait_for(|open| *open)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_job_that_runs_twice_adds_its_jobs_once() {
+    let directory = crate::support::TempDir::new("queue-batches-twice-adds");
+    let app = sqlite(&directory, "database").await;
+    let id = dispatch(
+        &app,
+        queue::batch([HoldAndAdd("twice".into())]).then(Note("then".into())),
+    )
+    .await;
+
+    let second = async {
+        while !records(&app).await.contains(&"twice".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.travel(2.minutes());
+        work(&app, "").await.assert_successful();
+        app.resolve::<Gate>().await.0.send_replace(true);
+    };
+    let (first, ()) = tokio::join!(work(&app, ""), second);
+    first.assert_successful();
+
+    assert_eq!(records(&app).await, ["twice", "twice", "b", "then"]);
+    assert_eq!(
+        counts(&app, id).await,
+        (2, 0, 0),
+        "only the success that's counted adds b"
+    );
+}
+
+#[tokio::test]
+async fn a_job_that_adds_jobs_to_a_pruned_batch_fails() {
+    let directory = crate::support::TempDir::new("queue-batches-add-pruned");
+    let app = sqlite(&directory, "database").await;
+    let id = dispatch(&app, queue::batch([item_then("a", "add:b")])).await;
+    statement(&app, "DELETE FROM job_batch_jobs").await;
+    statement(&app, "DELETE FROM job_batches").await;
+
+    let result = work(&app, "").await;
+    result.assert_successful();
+    assert_eq!(
+        records(&app).await,
+        ["a", "failed a"],
+        "b is never pushed. {}",
+        result.output()
+    );
+    let error: Option<String> = app
+        .scope(async || {
+            db::default_connection()?
+                .query("SELECT error FROM failed_jobs")
+                .scalar()
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(
+        error.is_some_and(|error| error.contains(&format!("the batch `{id}` doesn't exist"))),
+        "{}",
+        result.output()
+    );
 }

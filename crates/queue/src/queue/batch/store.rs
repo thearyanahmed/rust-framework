@@ -96,30 +96,6 @@ impl Store {
         Ok(Created::Empty)
     }
 
-    pub(crate) async fn add(&self, id: BatchId, members: &[Uuid]) -> Result<Options> {
-        let id = id.to_string();
-        self.connection
-            .transaction(async |_| {
-                let added = count(members.len());
-                let updated = self
-                    .batch(&id)
-                    .update(values! {
-                        total_jobs: col("total_jobs") + added,
-                        pending_jobs: col("pending_jobs") + added,
-                        finished_at: None::<Timestamp>,
-                    })
-                    .await?;
-                if updated == 0 {
-                    return Err(crate::error::fail(format!("the batch `{id}` doesn't exist")));
-                }
-                self.insert_members(&id, members).await?;
-
-                let options: Option<String> = self.batch(&id).value("options").await?;
-                decode_options(options.as_deref().unwrap_or("{}"))
-            })
-            .await
-    }
-
     async fn insert_members(&self, batch: &str, members: &[Uuid]) -> Result<()> {
         for chunk in members.chunks(CHUNK) {
             let rows: Vec<Values> = chunk
