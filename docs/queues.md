@@ -1262,7 +1262,7 @@ TimeoutStopSec=150
 WantedBy=multi-user.target
 ```
 
-When the worker receives `SIGTERM`, it stops claiming new jobs and waits for in-flight jobs to finish. Set your supervisor's stop timeout to more than twice your longest job's `timeout` so a job timing out on its final attempt still has time to run its `failed` hook.
+When the worker receives `SIGTERM`, it stops claiming new jobs and waits for in-flight jobs to finish. If it is waiting for a job at that moment, as a Redis worker with `block_for` or an SQS long poll does, it finishes that wait first and runs the job it receives. Set your supervisor's stop timeout to more than twice your longest job's `timeout`, plus that wait, so a job timing out on its final attempt still has time to run its `failed` hook.
 
 If a worker is killed abruptly or its server crashes, another worker reclaims its in-flight jobs roughly a minute later. The interrupted run counts as one attempt.
 

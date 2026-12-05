@@ -247,7 +247,9 @@ impl Driver for PollingDriver {
     }
 
     async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
-        std::future::pending().await
+        // a long poll that ends without a job
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(None)
     }
 
     async fn clear(&self, _queue: &str) -> laravel::Result<u64> {
@@ -256,7 +258,7 @@ impl Driver for PollingDriver {
 }
 
 #[tokio::test]
-async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
+async fn stopping_the_worker_lets_a_waiting_reserve_finish() {
     let app = Application::configure()
         .replace_env(Env::default())
         .with_config(|config, _| {
@@ -277,7 +279,7 @@ async fn stopping_the_worker_cancels_a_reserve_that_is_waiting_for_a_job() {
         app.command("queue:work").sends_signal(Signal::Interrupt),
     )
     .await
-    .expect("the worker should stop without waiting for the poll to end");
+    .expect("the worker should stop once the poll ends");
     result.assert_successful();
 }
 
@@ -1106,4 +1108,116 @@ mod sqs {
             "the worker took no job after the agent failed"
         );
     }
+}
+
+#[derive(Queueable)]
+struct RunsOnce;
+
+#[job(name = "drivers.runs_once")]
+impl RunsOnce {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("ran as attempt {}", attempt.number()));
+    }
+
+    async fn failed(self, error: &laravel::Error, records: Inject<Records>) {
+        records.push(format!("failed hook: {error}"));
+    }
+}
+
+// a backend whose claim commits before its reply reaches the worker, as the database's update,
+// redis's reserve script, and an SQS receive do.
+#[derive(Default)]
+struct Backend {
+    available: Mutex<VecDeque<(String, String, u32)>>,
+    reserved: Mutex<Vec<(String, String, u32)>>,
+}
+
+impl Backend {
+    // what a lapsed reservation does: the job comes back with its attempt count
+    fn lapse_reservations(&self) {
+        let reserved: Vec<_> = self.reserved.lock().unwrap().drain(..).collect();
+        self.available.lock().unwrap().extend(reserved);
+    }
+}
+
+struct SlowReplyDriver(Arc<Backend>);
+
+impl Driver for SlowReplyDriver {
+    type Job = MemoryJob;
+
+    async fn push(&self, queue: &str, payload: String, _delay: Duration) -> laravel::Result<()> {
+        self.0.available.lock().unwrap().push_back((queue.into(), payload, 0));
+        Ok(())
+    }
+
+    async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
+        let claimed = self.0.available.lock().unwrap().pop_front();
+        let Some((queue, payload, attempts)) = claimed else {
+            return Ok(None);
+        };
+        self.0
+            .reserved
+            .lock()
+            .unwrap()
+            .push((queue.clone(), payload.clone(), attempts + 1));
+
+        // the reply is on its way while the stop signal arrives
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        self.0.reserved.lock().unwrap().clear();
+        Ok(Some(MemoryJob {
+            memory: Arc::new(Memory::default()),
+            queue,
+            payload,
+            attempts: attempts + 1,
+        }))
+    }
+
+    async fn clear(&self, _queue: &str) -> laravel::Result<u64> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn a_job_reserved_as_the_worker_stops_still_runs() {
+    let backend = Arc::new(Backend::default());
+    let shared = Arc::clone(&backend);
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.queue.default = "slow".into();
+            config.queue.failed = laravel::config::queue::FailedJobs::Discard;
+            config.queue.add_connection("slow", ConnectionConfig::custom("slow"));
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+        })
+        .with_services(move |app| {
+            app.queue().extend("slow", move |_app, _definition| {
+                let backend = Arc::clone(&shared);
+                async move { Ok(SlowReplyDriver(backend)) }
+            });
+        })
+        .create();
+
+    app.scope(async || RunsOnce.dispatch().await).await.unwrap();
+
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(10),
+        app.command("queue:work").sends_signal(Signal::Interrupt),
+    )
+    .await
+    .expect("the worker should stop");
+    stopped
+        .assert_successful()
+        .assert_error_output_contains("Waiting for 1 running job to finish.");
+    assert_eq!(records(&app).await, ["ran as attempt 1"], "{}", stopped.output());
+    assert!(
+        backend.reserved.lock().unwrap().is_empty(),
+        "the worker took the job it reserved"
+    );
+
+    backend.lapse_reservations();
+    work(&app, "").await.assert_successful();
+    assert_eq!(records(&app).await, ["ran as attempt 1"], "the job runs once");
 }

@@ -93,9 +93,8 @@ pub trait Driver: Send + Sync + 'static {
     /// Reserve the next available job for [`LEASE`], from the first of `queues` that has one.
     ///
     /// Returns `None` when none of the queues has a job. This method may wait for a job to arrive,
-    /// as a long poll does. When the worker is told to stop, it drops a pending `reserve`. A job
-    /// reserved at that moment never runs, and becomes available again once its reservation lapses,
-    /// as a stopped worker's job does.
+    /// as a long poll does. When the worker is told to stop, it lets a pending `reserve` finish and
+    /// runs the job it returns before exiting, so a long wait here delays the worker's shutdown.
     ///
     /// # Errors
     ///

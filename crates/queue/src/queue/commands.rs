@@ -109,14 +109,13 @@ impl Work {
                 }
                 Next::Reserve(unpaused) => unpaused,
             };
+            // never race a reserve against the stop signal: a backend may have claimed the job and
+            // counted the attempt before its reply arrives, so dropping the reserve loses the job and
+            // burns that attempt. like laravel, finish the reserve, run what it returned, then stop.
             let reserved = if unpaused.is_empty() {
                 Ok(None)
             } else {
-                tokio::select! {
-                    biased;
-                    Ok(()) = stop.changed() => continue,
-                    reserved = worker.reserve(&unpaused).instrument(untraced()) => reserved,
-                }
+                worker.reserve(&unpaused).instrument(untraced()).await
             };
             let wait = match reserved {
                 Ok(Some(job)) => {
