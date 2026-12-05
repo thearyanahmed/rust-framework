@@ -1097,3 +1097,166 @@ async fn stored_batches(app: &Application) -> Vec<(String, i64)> {
     .await
     .unwrap()
 }
+
+#[derive(Queueable)]
+struct AddsB;
+
+#[job(tries = 2)]
+impl AddsB {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("a attempt {}", attempt.number()));
+        attempt.add_to_batch([item("b")]);
+    }
+}
+
+/// Jobs kept in memory, whose first push of the job named `c` fails.
+#[derive(Default)]
+struct Flaky {
+    jobs: std::sync::Mutex<std::collections::VecDeque<(String, String, u32)>>,
+    failed: AtomicBool,
+}
+
+struct FlakyDriver(std::sync::Arc<Flaky>);
+
+struct FlakyJob {
+    flaky: std::sync::Arc<Flaky>,
+    queue: String,
+    payload: String,
+    attempts: u32,
+}
+
+impl queue::Driver for FlakyDriver {
+    type Job = FlakyJob;
+
+    async fn push(&self, queue: &str, payload: String, _delay: Duration) -> laravel::Result<()> {
+        let value: serde_json::Value = serde_json::from_str(&payload)?;
+        if value["data"]["name"] == "c" && !self.0.failed.swap(true, Ordering::SeqCst) {
+            return Err(laravel::abort_with(503, "the queue is unavailable"));
+        }
+        self.0.jobs.lock().unwrap().push_back((queue.into(), payload, 0));
+        Ok(())
+    }
+
+    async fn reserve(&self, queues: &[String]) -> laravel::Result<Option<FlakyJob>> {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        for queue in queues {
+            if let Some(index) = jobs.iter().position(|(name, ..)| name == queue) {
+                let (queue, payload, attempts) = jobs.remove(index).unwrap();
+                return Ok(Some(FlakyJob {
+                    flaky: std::sync::Arc::clone(&self.0),
+                    queue,
+                    payload,
+                    attempts: attempts + 1,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn clear(&self, queue: &str) -> laravel::Result<u64> {
+        let mut jobs = self.0.jobs.lock().unwrap();
+        let before = jobs.len();
+        jobs.retain(|(name, ..)| name != queue);
+        Ok((before - jobs.len()) as u64)
+    }
+}
+
+impl queue::ReservedJob for FlakyJob {
+    fn queue(&self) -> &str {
+        &self.queue
+    }
+
+    fn payload(&self) -> &str {
+        &self.payload
+    }
+
+    fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    async fn renew(&self) -> laravel::Result<queue::Reservation> {
+        Ok(queue::Reservation::Held)
+    }
+
+    async fn delete(&self) -> laravel::Result<queue::Reservation> {
+        Ok(queue::Reservation::Held)
+    }
+
+    async fn release(&self, _delay: Duration) -> laravel::Result<queue::Reservation> {
+        self.flaky
+            .jobs
+            .lock()
+            .unwrap()
+            .push_back((self.queue.clone(), self.payload.clone(), self.attempts));
+        Ok(queue::Reservation::Held)
+    }
+}
+
+#[tokio::test]
+async fn a_retried_job_whose_chain_cant_go_on_adds_its_jobs_once() {
+    let directory = crate::support::TempDir::new("queue-batches-retry-adds-once");
+    let url = format!("sqlite://{}?mode=rwc", directory.join("batches.sqlite").display());
+    // This creates the batch tables in the file the app below shares.
+    application(url.clone(), "database").await;
+    let flaky = std::sync::Arc::new(Flaky::default());
+    let shared = std::sync::Arc::clone(&flaky);
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.queue.default = "flaky".into();
+            config.queue.failed = laravel::config::queue::FailedJobs::Discard;
+            config
+                .queue
+                .add_connection("flaky", laravel::config::queue::ConnectionConfig::custom("Flaky"));
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), DatabaseConnection::new(url));
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+            services.instance(Repaired::default());
+            services.instance(Notes::default());
+        })
+        .with_services(move |app| {
+            app.queue().extend("flaky", move |_app, _definition| {
+                let flaky = std::sync::Arc::clone(&shared);
+                async move { Ok(FlakyDriver(flaky)) }
+            });
+        })
+        .create();
+    let id = dispatch(
+        &app,
+        queue::batch([queue::chain(AddsB).then(item("c"))]).then(Note("then".into())),
+    )
+    .await;
+
+    // A succeeds and adds b, but pushing c fails, so the worker retries a.
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        app.command("queue:work flaky --stop-when-empty"),
+    )
+    .await
+    .expect("the worker should stop once no job is available")
+    .assert_successful();
+
+    let records = records(&app).await;
+    let runs = |name: &str| records.iter().filter(|record| *record == name).count();
+    let counts = counts(&app, id).await;
+    assert!(flaky.failed.load(Ordering::SeqCst), "pushing c should have failed once");
+    assert_eq!(
+        runs("b"),
+        1,
+        "b, which a added, should run once. Records: {records:?}, (total, pending, failed): {counts:?}"
+    );
+    assert_eq!(runs("c"), 1, "c should run once. Records: {records:?}");
+    assert_eq!(
+        counts,
+        (3, 0, 0),
+        "the batch should count a, b, and c once each as (total, pending, failed). Records: {records:?}"
+    );
+    assert!(find(&app, id).await.is_finished(), "{counts:?} {records:?}");
+    assert_eq!(runs("then"), 1, "{counts:?} {records:?}");
+}
