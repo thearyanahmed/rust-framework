@@ -1107,3 +1107,126 @@ mod sqs {
         );
     }
 }
+// reproduces a job lost when the worker stops while a reserve is in flight.
+// models a backend whose claim commits on the server before the reply reaches the worker,
+// as redis's RESERVE script, an SQS ReceiveMessage, or the database UPDATE then SELECT do.
+
+#[derive(Queueable)]
+struct RunsOnce;
+
+#[job(name = "drivers.runs_once")]
+impl RunsOnce {
+    async fn handle(self, records: Inject<Records>, attempt: &Attempt) {
+        records.push(format!("ran as attempt {}", attempt.number()));
+    }
+
+    async fn failed(self, error: &laravel::Error, records: Inject<Records>) {
+        records.push(format!("failed hook: {error}"));
+    }
+}
+
+#[derive(Default)]
+struct Backend {
+    available: Mutex<VecDeque<(String, String, u32)>>,
+    reserved: Mutex<Vec<(String, String, u32)>>,
+}
+
+impl Backend {
+    // what a lapsed reservation does: the job comes back, keeping its attempt count
+    fn lapse_reservations(&self) {
+        let reserved: Vec<_> = self.reserved.lock().unwrap().drain(..).collect();
+        self.available.lock().unwrap().extend(reserved);
+    }
+}
+
+struct SlowReplyDriver(Arc<Backend>);
+
+impl Driver for SlowReplyDriver {
+    type Job = MemoryJob;
+
+    async fn push(&self, queue: &str, payload: String, _delay: Duration) -> laravel::Result<()> {
+        self.0.available.lock().unwrap().push_back((queue.into(), payload, 0));
+        Ok(())
+    }
+
+    async fn reserve(&self, _queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
+        // the "server" claims the job and counts the attempt
+        let claimed = self.0.available.lock().unwrap().pop_front();
+        let Some((queue, payload, attempts)) = claimed else {
+            return Ok(None);
+        };
+        self.0
+            .reserved
+            .lock()
+            .unwrap()
+            .push((queue.clone(), payload.clone(), attempts + 1));
+
+        // the reply is still on the wire
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        self.0.reserved.lock().unwrap().clear();
+        Ok(Some(MemoryJob {
+            memory: Arc::new(Memory::default()),
+            queue,
+            payload,
+            attempts: attempts + 1,
+        }))
+    }
+
+    async fn clear(&self, _queue: &str) -> laravel::Result<u64> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn a_job_reserved_as_the_worker_stops_still_runs() {
+    let backend = Arc::new(Backend::default());
+    let shared = Arc::clone(&backend);
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.queue.default = "slow".into();
+            config.queue.failed = laravel::config::queue::FailedJobs::Discard;
+            config.queue.add_connection("slow", ConnectionConfig::custom("slow"));
+        })
+        .with_services(|services| {
+            services.instance(Records::default());
+        })
+        .with_services(move |app| {
+            app.queue().extend("slow", move |_app, _definition| {
+                let backend = Arc::clone(&shared);
+                async move { Ok(SlowReplyDriver(backend)) }
+            });
+        })
+        .create();
+
+    app.scope(async || RunsOnce.dispatch().await).await.unwrap();
+
+    // a deploy sends SIGTERM while the reply to the claim is in flight
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(10),
+        app.command("queue:work").sends_signal(Signal::Interrupt),
+    )
+    .await
+    .expect("the worker should stop");
+    stopped.assert_successful();
+    eprintln!(
+        "after stop: records={:?} reserved={:?} available={}",
+        records(&app).await,
+        backend
+            .reserved
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(.., a)| *a)
+            .collect::<Vec<_>>(),
+        backend.available.lock().unwrap().len()
+    );
+
+    // the reservation lapses and the next worker picks the job up
+    backend.lapse_reservations();
+    let next = work(&app, "").await;
+    next.assert_successful();
+
+    assert_eq!(records(&app).await, ["ran as attempt 1"], "{}", next.output());
+}
