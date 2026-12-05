@@ -1,0 +1,33 @@
+name: Repro
+
+# runs the reproduction tests for open queue bugs on demand, outside the main CI
+on:
+  push:
+    branches: ['repro/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  batch-add-duplicates:
+    name: A retried job adds its batch jobs once
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run the reproduction
+        run: >
+          cargo test --all-features --test queue
+          queue_batches::a_retried_job_whose_chain_cant_go_on_adds_its_jobs_once
+          -- --nocapture --exact
