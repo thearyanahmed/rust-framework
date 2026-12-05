@@ -396,3 +396,125 @@ pub mod queue {
         }
     }
 }
+
+/// A queue driver that keeps its jobs in memory, for tests of custom drivers.
+pub mod memory {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use laravel::queue::{Driver, Reservation, ReservedJob};
+
+    #[derive(Default)]
+    pub struct Memory {
+        pub jobs: Mutex<VecDeque<(String, String, u32)>>,
+        fail_push_of: Mutex<Option<String>>,
+        failed: AtomicBool,
+    }
+
+    impl Memory {
+        /// Memory whose first push of a job whose data has `name` as its `name` fails.
+        pub fn failing_push_of(name: &str) -> Self {
+            Self {
+                fail_push_of: Mutex::new(Some(name.into())),
+                ..Self::default()
+            }
+        }
+
+        pub fn failed_a_push(&self) -> bool {
+            self.failed.load(Ordering::SeqCst)
+        }
+
+        fn fails(&self, payload: &str) -> laravel::Result<bool> {
+            let mut fail = self.fail_push_of.lock().unwrap();
+            let Some(name) = fail.as_deref() else {
+                return Ok(false);
+            };
+            let value: serde_json::Value = serde_json::from_str(payload)?;
+            if value["data"]["name"] != name {
+                return Ok(false);
+            }
+            *fail = None;
+            self.failed.store(true, Ordering::SeqCst);
+
+            Ok(true)
+        }
+    }
+
+    pub struct MemoryDriver(pub Arc<Memory>);
+
+    pub struct MemoryJob {
+        memory: Arc<Memory>,
+        queue: String,
+        payload: String,
+        attempts: u32,
+    }
+
+    impl Driver for MemoryDriver {
+        type Job = MemoryJob;
+
+        async fn push(&self, queue: &str, payload: String, _delay: Duration) -> laravel::Result<()> {
+            if self.0.fails(&payload)? {
+                return Err(laravel::abort_with(503, "the queue is unavailable"));
+            }
+            self.0.jobs.lock().unwrap().push_back((queue.into(), payload, 0));
+            Ok(())
+        }
+
+        async fn reserve(&self, queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
+            let mut jobs = self.0.jobs.lock().unwrap();
+            for queue in queues {
+                if let Some(index) = jobs.iter().position(|(name, ..)| name == queue) {
+                    let (queue, payload, attempts) = jobs.remove(index).unwrap();
+                    return Ok(Some(MemoryJob {
+                        memory: Arc::clone(&self.0),
+                        queue,
+                        payload,
+                        attempts: attempts + 1,
+                    }));
+                }
+            }
+
+            Ok(None)
+        }
+
+        async fn clear(&self, queue: &str) -> laravel::Result<u64> {
+            let mut jobs = self.0.jobs.lock().unwrap();
+            let before = jobs.len();
+            jobs.retain(|(name, ..)| name != queue);
+            Ok((before - jobs.len()) as u64)
+        }
+    }
+
+    impl ReservedJob for MemoryJob {
+        fn queue(&self) -> &str {
+            &self.queue
+        }
+
+        fn payload(&self) -> &str {
+            &self.payload
+        }
+
+        fn attempts(&self) -> u32 {
+            self.attempts
+        }
+
+        async fn renew(&self) -> laravel::Result<Reservation> {
+            Ok(Reservation::Held)
+        }
+
+        async fn delete(&self) -> laravel::Result<Reservation> {
+            Ok(Reservation::Held)
+        }
+
+        async fn release(&self, _delay: Duration) -> laravel::Result<Reservation> {
+            self.memory
+                .jobs
+                .lock()
+                .unwrap()
+                .push_back((self.queue.clone(), self.payload.clone(), self.attempts));
+            Ok(Reservation::Held)
+        }
+    }
+}

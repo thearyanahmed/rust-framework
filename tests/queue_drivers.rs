@@ -1,5 +1,4 @@
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::Application;
@@ -9,11 +8,12 @@ use laravel::console::Signal;
 use laravel::container::Inject;
 use laravel::foundation::StartupError;
 use laravel::queue::Queueable;
-use laravel::queue::{Attempt, Driver, Reservation, ReservedJob, job};
+use laravel::queue::{Attempt, Driver, job};
 use laravel::testing::{MakesConsoleRequests, TestCommandResult};
 use laravel::time::ToSpan;
 
 use crate::queue::Records;
+use crate::support::memory::{Memory, MemoryDriver, MemoryJob};
 
 #[derive(Queueable)]
 struct Flaky {
@@ -81,84 +81,6 @@ async fn work(app: &Application, options: &str) -> TestCommandResult {
 
 async fn records(app: &Application) -> Vec<String> {
     app.resolve::<Records>().await.all()
-}
-
-#[derive(Default)]
-struct Memory {
-    jobs: Mutex<VecDeque<(String, String, u32)>>,
-}
-
-struct MemoryDriver(Arc<Memory>);
-
-struct MemoryJob {
-    memory: Arc<Memory>,
-    queue: String,
-    payload: String,
-    attempts: u32,
-}
-
-impl Driver for MemoryDriver {
-    type Job = MemoryJob;
-
-    async fn push(&self, queue: &str, payload: String, _delay: Duration) -> laravel::Result<()> {
-        self.0.jobs.lock().unwrap().push_back((queue.into(), payload, 0));
-        Ok(())
-    }
-
-    async fn reserve(&self, queues: &[String]) -> laravel::Result<Option<MemoryJob>> {
-        let mut jobs = self.0.jobs.lock().unwrap();
-        for queue in queues {
-            if let Some(index) = jobs.iter().position(|(name, ..)| name == queue) {
-                let (queue, payload, attempts) = jobs.remove(index).unwrap();
-                return Ok(Some(MemoryJob {
-                    memory: Arc::clone(&self.0),
-                    queue,
-                    payload,
-                    attempts: attempts + 1,
-                }));
-            }
-        }
-
-        Ok(None)
-    }
-
-    async fn clear(&self, queue: &str) -> laravel::Result<u64> {
-        let mut jobs = self.0.jobs.lock().unwrap();
-        let before = jobs.len();
-        jobs.retain(|(name, ..)| name != queue);
-        Ok((before - jobs.len()) as u64)
-    }
-}
-
-impl ReservedJob for MemoryJob {
-    fn queue(&self) -> &str {
-        &self.queue
-    }
-
-    fn payload(&self) -> &str {
-        &self.payload
-    }
-
-    fn attempts(&self) -> u32 {
-        self.attempts
-    }
-
-    async fn renew(&self) -> laravel::Result<Reservation> {
-        Ok(Reservation::Held)
-    }
-
-    async fn delete(&self) -> laravel::Result<Reservation> {
-        Ok(Reservation::Held)
-    }
-
-    async fn release(&self, _delay: Duration) -> laravel::Result<Reservation> {
-        self.memory
-            .jobs
-            .lock()
-            .unwrap()
-            .push_back((self.queue.clone(), self.payload.clone(), self.attempts));
-        Ok(Reservation::Held)
-    }
 }
 
 #[derive(Debug)]
@@ -303,6 +225,7 @@ async fn connections_using_an_unregistered_driver_stop_the_application() {
 
 #[cfg(all(feature = "sqs", feature = "database-sqlite"))]
 mod sqs {
+    use std::sync::Mutex;
 
     use aws_sdk_sqs::Client;
     use aws_sdk_sqs::config::{BehaviorVersion, Credentials, Region};
