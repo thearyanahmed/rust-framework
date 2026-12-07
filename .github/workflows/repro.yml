@@ -43,8 +43,8 @@ jobs:
 
       - name: Run the reproduction on SQLite and MySQL
         run: >
-          cargo test --all-features --test database
+          cargo test --all-features --test database --
           database_query_builder::query_builder_runs_on_sqlite
           database_query_builder::query_builder_runs_on_mysql
           database_query_builder::json_null_checks_work_with_a_binary_mysql_connection_collation
-          -- --include-ignored --nocapture
+          --include-ignored --nocapture
