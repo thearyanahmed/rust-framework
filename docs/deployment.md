@@ -87,7 +87,7 @@ Run the server under a process manager, such as systemd or your container platfo
 <a name="stopping-gracefully"></a>
 ### Stopping gracefully
 
-When your process manager stops the previous server with `SIGTERM` (or when you press Ctrl+C), Laravel stops accepting new connections and gives in-flight requests time to finish. `SERVER_SHUTDOWN_TIMEOUT` controls how long the server waits, defaulting to 20 seconds. Any request still running when the timeout expires receives a `503` response. Keep this value shorter than your process manager's kill grace period so the server exits cleanly before being terminated.
+When your process manager stops the previous server with `SIGTERM` (or when you press Ctrl+C), Laravel stops accepting new connections and gives in-flight requests time to finish. `SERVER_SHUTDOWN_TIMEOUT` controls how long the server waits, defaulting to 20 seconds. Any request still running when the timeout expires receives a `503` response. A second `SIGTERM` or Ctrl+C cuts the wait short, and the server still closes its connections and database pools before it exits. Keep this value shorter than your process manager's kill grace period so the server exits cleanly before being terminated.
 
 During shutdown, [event streams](responses.md#event-streams) close immediately so browsers reconnect to the new instance. [Ticks](tasks.md#ticks) stop scheduling new runs, and any tick marked `run_on_shutdown` executes one final time after active requests and [background work](tasks.md#managed-background-work) finish.
 

@@ -6,9 +6,10 @@ use futures_util::{FutureExt, future::FusedFuture};
 use tracing::Instrument;
 
 use super::connections::{self, LimitedListener};
-use super::{Application, LoggingError, shutdown_signal, telemetry};
+use super::{Application, LoggingError, telemetry};
 use crate::config::dotenv;
 use crate::console::markup::clean;
+use crate::console::signals::stopping_signals;
 use crate::console::{CommandsInternals as _, Console, ConsoleInternals as _};
 use crate::context::{App, Context, Internals};
 use crate::errors::panic;
@@ -80,7 +81,8 @@ impl Application {
         };
 
         let mut console = Console::terminal();
-        let code = runtime.block_on(self.run_and_finish(program, arguments, &mut console, shutdown_signal()));
+        let (interrupted, _) = stopping_signals();
+        let code = runtime.block_on(self.run_and_finish(program, arguments, &mut console, interrupted));
 
         // Blocking work can't be cancelled, so stop waiting for it once its deadline has passed...
         runtime.shutdown_timeout(CLOSING);
@@ -184,7 +186,8 @@ impl Application {
     /// The server stops accepting connections, and requests in progress get up to the `server`
     /// section's `shutdown_timeout` to finish, so a deploy doesn't cut them off. After that, the
     /// server answers requests that are still running with a `503`, even if the runtime keeps
-    /// running other work.
+    /// running other work. A second Ctrl+C or `SIGTERM` cuts the wait short, rather than ending the
+    /// process before it stops.
     ///
     /// # Errors
     ///
@@ -204,10 +207,11 @@ impl Application {
             self.boot().await.map_err(std::io::Error::other)?;
 
             let listener = tokio::net::TcpListener::bind(address).await?;
-            self.serve_on(listener, console, shutdown_signal()).await
+            let (shutdown, interrupted) = stopping_signals();
+            self.serve_on(listener, console, shutdown, interrupted).await
         }
         .await;
-        finish(&shared, shutdown_signal()).await;
+        finish(&shared, stopping_signals().0).await;
         result
     }
 
@@ -216,6 +220,7 @@ impl Application {
         listener: tokio::net::TcpListener,
         console: &mut Console,
         shutdown: impl Future<Output = ()> + Send + 'static,
+        interrupted: impl Future<Output = ()>,
     ) -> std::io::Result<()> {
         let address = listener.local_addr()?;
         let grace = self.config().server.shutdown_timeout;
@@ -243,9 +248,12 @@ impl Application {
         let deadline = async {
             if stopped.await.is_ok() {
                 console.info(format!("Stopping. Waiting up to {grace} for the work in progress."));
-                tokio::time::sleep(*grace).await;
+                tokio::select! {
+                    () = tokio::time::sleep(*grace) => false,
+                    () = interrupted => true,
+                }
             } else {
-                std::future::pending::<()>().await;
+                std::future::pending::<bool>().await
             }
         };
 
@@ -260,8 +268,12 @@ impl Application {
                 close_database(&self.shared).await;
                 result
             } => result,
-            () = deadline => {
-                console.warn(format!("Stopped with work still in progress after {grace}."));
+            interrupted = deadline => {
+                if interrupted {
+                    console.warn("Interrupted: stopped with work still in progress.");
+                } else {
+                    console.warn(format!("Stopped with work still in progress after {grace}."));
+                }
 
                 // Connections outlive the server future, so cut off requests before allowing connections to close...
                 self.shared.shutdown.cut_off();
@@ -916,9 +928,14 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            app.serve_on(listener, &mut Console::captured(), async {
-                let _ = stopped.await;
-            })
+            app.serve_on(
+                listener,
+                &mut Console::captured(),
+                async {
+                    let _ = stopped.await;
+                },
+                std::future::pending(),
+            )
             .await
         });
         (address, stop, server)
@@ -963,9 +980,14 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
             let server = tokio::spawn(async move {
-                app.serve_on(listener, &mut Console::captured(), async {
-                    let _ = shutdown.await;
-                })
+                app.serve_on(
+                    listener,
+                    &mut Console::captured(),
+                    async {
+                        let _ = shutdown.await;
+                    },
+                    std::future::pending(),
+                )
                 .await
             });
 
@@ -2040,5 +2062,73 @@ mod tests {
             let expected: &[&str] = if complete { &["held", "final"] } else { &[] };
             assert_eq!(*events.lock().unwrap(), expected);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_signal_cuts_the_wait_for_work_in_progress_short() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let entered = Arc::new(Notify::new());
+        let app = Application::configure()
+            .replace_env(crate::config::Env::from_iter([("APP_KEY", "")]))
+            .with_config(|config, _| config.server.shutdown_timeout = Duration::from_secs(60).into())
+            .with_routing({
+                let entered = Arc::clone(&entered);
+                move |routing, _| {
+                    routing.api_prefix("");
+                    routing.api(|route| {
+                        route.get("/hung", move || {
+                            let entered = Arc::clone(&entered);
+                            async move {
+                                entered.notify_one();
+                                std::future::pending::<&'static str>().await
+                            }
+                        });
+                    });
+                }
+            })
+            .create();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+        let (interrupt, interrupted) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            app.serve_on(
+                listener,
+                &mut Console::captured(),
+                async {
+                    let _ = stopping.await;
+                },
+                async {
+                    let _ = interrupted.await;
+                },
+            )
+            .await
+        });
+
+        let mut hung = tokio::net::TcpStream::connect(address).await.unwrap();
+        hung.write_all(b"GET /hung HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the request reaches its handler");
+        stop.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!server.is_finished(), "the server waits for the request in flight");
+
+        let interrupting = Instant::now();
+        interrupt.send(()).unwrap();
+        stopped(server).await.unwrap();
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), hung.read_to_end(&mut response)).await;
+
+        assert!(
+            interrupting.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            interrupting.elapsed()
+        );
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
     }
 }

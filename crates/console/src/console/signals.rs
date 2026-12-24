@@ -376,13 +376,19 @@ impl Listener {
     }
 
     pub async fn receive(mut self) -> Received {
+        self.recv().await?;
+        Ok((self.signal, self))
+    }
+
+    /// Wait for the next delivery of this listener's signal.
+    async fn recv(&mut self) -> io::Result<()> {
         #[cfg(any(unix, windows))]
         if self.receiver.recv().await.is_none() {
             return Err(io::Error::other("the operating-system signal listener closed"));
         }
         #[cfg(not(any(unix, windows)))]
         std::future::pending::<()>().await;
-        Ok((self.signal, self))
+        Ok(())
     }
 }
 
@@ -587,33 +593,86 @@ pub fn trap_stop(console: &Console) -> std::io::Result<tokio::sync::watch::Recei
 
 /// Wait for Ctrl+C, or for `SIGTERM` on platforms with signals.
 pub async fn shutdown_signal() {
-    #[cfg(unix)]
-    let interrupt = async {
-        if let Ok(interrupt) = Listener::new(Signal::Interrupt) {
-            let _ = interrupt.receive().await;
-        }
-    };
+    ShutdownSignals::listen().recv().await;
+}
 
-    #[cfg(not(unix))]
-    let interrupt = async {
-        let _ = tokio::signal::ctrl_c().await;
+/// Wait for the first Ctrl+C or `SIGTERM`, then for the next one.
+///
+/// The first future completes on the first signal. From then on, the signals stay caught until the
+/// process exits, so a repeated signal can't end the process with its default action while it
+/// stops. The second future completes on the next signal after the first, to cut the stop short,
+/// and never completes if the first future is dropped before a signal arrives.
+pub fn stopping_signals() -> (
+    impl Future<Output = ()> + Send + 'static,
+    impl Future<Output = ()> + Send + 'static,
+) {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<Stopping>();
+    let first = async move {
+        let mut signals = ShutdownSignals::listen();
+        signals.recv().await;
+        // Unsent, or never received, the signals are retained when dropped...
+        let _ = sender.send(Stopping(Some(signals)));
     };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match Listener::new(Signal::Terminate) {
-            Ok(terminate) => {
-                let _ = terminate.receive().await;
+    let next = async move {
+        match receiver.await {
+            Ok(mut stopping) => {
+                if let Some(signals) = &mut stopping.0 {
+                    signals.recv().await;
+                }
             }
             Err(_) => std::future::pending().await,
         }
     };
+    (first, next)
+}
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+/// Listeners for Ctrl+C and, on Unix, `SIGTERM`.
+struct ShutdownSignals {
+    interrupt: Option<Listener>,
+    #[cfg(unix)]
+    terminate: Option<Listener>,
+}
 
-    tokio::select! {
-        () = interrupt => {}
-        () = terminate => {}
+impl ShutdownSignals {
+    fn listen() -> Self {
+        Self {
+            interrupt: Listener::new(Signal::Interrupt).ok(),
+            #[cfg(unix)]
+            terminate: Listener::new(Signal::Terminate).ok(),
+        }
+    }
+
+    /// Wait for the next signal. A signal that couldn't be listened to never arrives.
+    async fn recv(&mut self) {
+        async fn next(listener: Option<&mut Listener>) {
+            let received = match listener {
+                Some(listener) => listener.recv().await.is_ok(),
+                None => false,
+            };
+            if !received {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        #[cfg(unix)]
+        tokio::select! {
+            () = next(self.interrupt.as_mut()) => {}
+            () = next(self.terminate.as_mut()) => {}
+        }
+        #[cfg(not(unix))]
+        next(self.interrupt.as_mut()).await;
+    }
+}
+
+/// Shutdown signals received once, which keep listening until the process exits.
+struct Stopping(Option<ShutdownSignals>);
+
+impl Drop for Stopping {
+    fn drop(&mut self) {
+        static RETAINED: Mutex<Vec<ShutdownSignals>> = Mutex::new(Vec::new());
+
+        if let Some(signals) = self.0.take() {
+            RETAINED.lock().unwrap_or_else(PoisonError::into_inner).push(signals);
+        }
     }
 }

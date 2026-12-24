@@ -29,7 +29,6 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures_util::FutureExt;
 
-pub(crate) use crate::console::signals::shutdown_signal;
 pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
 
 pub(crate) use self::boot::Boot;

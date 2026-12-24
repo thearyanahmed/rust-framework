@@ -157,3 +157,108 @@ fn real_signals_dispatch_and_untrapped_signals_keep_their_default_action() {
         }
     }
 }
+
+fn raise_terminate() {
+    signal_hook::low_level::raise(signal_hook::consts::SIGTERM).unwrap();
+}
+
+/// Serve until a SIGTERM, with a request that never finishes, and stop on a second SIGTERM.
+async fn serve_through_two_signals() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_KEY", "")]))
+        .with_config(|config, _| config.server.shutdown_timeout = Duration::from_secs(60).into())
+        .with_routing({
+            let entered = std::sync::Arc::clone(&entered);
+            move |routing, _| {
+                routing.api_prefix("");
+                routing.api(|route| {
+                    route.get("/hung", move || {
+                        let entered = std::sync::Arc::clone(&entered);
+                        async move {
+                            entered.notify_one();
+                            std::future::pending::<&'static str>().await
+                        }
+                    });
+                });
+            }
+        })
+        .create();
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let server = tokio::spawn(app.serve(address));
+
+    let mut hung = loop {
+        match tokio::net::TcpStream::connect(address).await {
+            Ok(stream) => break stream,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    hung.write_all(b"GET /hung HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    entered.notified().await;
+    raise_terminate();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!server.is_finished(), "the server waits for the request in flight");
+    raise_terminate();
+
+    server.await.unwrap().unwrap();
+    let mut response = Vec::new();
+    hung.read_to_end(&mut response).await.unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+}
+
+#[test]
+fn os_stop_child() {
+    let Ok(case) = std::env::var("LARAVEL_STOP_CHILD") else {
+        return;
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        if case == "serve" {
+            serve_through_two_signals().await;
+        } else {
+            let (first, next) = crate::console::signals::stopping_signals();
+            let waiting = tokio::spawn(first);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            raise_terminate();
+            waiting.await.unwrap();
+            raise_terminate();
+            next.await;
+        }
+    });
+    drop(runtime);
+    // Signals stay caught after stopping, until the process exits...
+    raise_terminate();
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+#[test]
+fn repeated_signals_while_stopping_dont_end_the_process() {
+    for case in ["signals", "serve"] {
+        let mut child = Process::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::console_signals::os_stop_child", "--nocapture"])
+            .env("LARAVEL_STOP_CHILD", case)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!("Stop child {case} timed out: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{case}: {output:?}");
+    }
+}
