@@ -611,15 +611,11 @@ pub fn stopping_signals() -> (
         let mut signals = ShutdownSignals::listen();
         signals.recv().await;
         // Unsent, or never received, the signals are retained when dropped...
-        let _ = sender.send(Stopping(Some(signals)));
+        let _ = sender.send(Stopping(signals));
     };
     let next = async move {
         match receiver.await {
-            Ok(mut stopping) => {
-                if let Some(signals) = &mut stopping.0 {
-                    signals.recv().await;
-                }
-            }
+            Ok(mut stopping) => stopping.0.recv().await,
             Err(_) => std::future::pending().await,
         }
     };
@@ -627,6 +623,7 @@ pub fn stopping_signals() -> (
 }
 
 /// Listeners for Ctrl+C and, on Unix, `SIGTERM`.
+#[derive(Default)]
 struct ShutdownSignals {
     interrupt: Option<Listener>,
     #[cfg(unix)]
@@ -665,14 +662,13 @@ impl ShutdownSignals {
 }
 
 /// Shutdown signals received once, which keep listening until the process exits.
-struct Stopping(Option<ShutdownSignals>);
+struct Stopping(ShutdownSignals);
 
 impl Drop for Stopping {
     fn drop(&mut self) {
         static RETAINED: Mutex<Vec<ShutdownSignals>> = Mutex::new(Vec::new());
 
-        if let Some(signals) = self.0.take() {
-            RETAINED.lock().unwrap_or_else(PoisonError::into_inner).push(signals);
-        }
+        let signals = std::mem::take(&mut self.0);
+        RETAINED.lock().unwrap_or_else(PoisonError::into_inner).push(signals);
     }
 }
